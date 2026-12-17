@@ -155,7 +155,10 @@ export default function HomeFeed(props: Props) {
 
   const liveResults = useMemo(() => {
     let source: Channel[]
-    if (feed === 'favorites') source = favorites
+    // Any text query searches the complete channel catalog, regardless of the
+    // currently selected shelf/category/favorites/recent filter.
+    if (key) source = channels
+    else if (feed === 'favorites') source = favorites
     else if (feed === 'recent') source = recents
     else if (feed.startsWith('group:')) { const group = feed.slice(6); source = channels.filter((channel) => groupOf(channel) === group) }
     else if (feed.startsWith('cat:')) { const category = feed.slice(4); source = rankForShelf(channels.filter((channel) => channel.group === category)) }
@@ -233,7 +236,7 @@ export default function HomeFeed(props: Props) {
     setDrawerOpen((value) => { const next = !value; try { localStorage.setItem(DRAWER_STORAGE_KEY, next ? '1' : '0') } catch { /* ignore */ } return next })
   }
   const choose = (next: Feed) => { setFeed(next); setMobileDrawer(false) }
-  const submitSearch = () => { searchRef.current?.blur(); if (feed !== 'all' && key) setFeed('all') }
+  const submitSearch = () => { searchRef.current?.blur(); if (key && feed !== 'all') setFeed('all') }
 
   const brazilianGroups = groups.filter((group) => !isForeignGroup(group) && group !== 'Internacionais')
   const foreignGroups = groups.filter((group) => isForeignGroup(group) || group === 'Internacionais')

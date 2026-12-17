@@ -39,6 +39,7 @@ const THEATER_STORAGE_KEY = 'streamhub-theater-mode'
 const LAST_LIVE_STORAGE_KEY = 'streamhub-last-live-channel'
 const FAVORITE_GROUPS_STORAGE_KEY = 'streamhub-favorite-groups'
 const MOSAIC_STORAGE_KEY = 'streamhub-mosaic-channels'
+const normalizeSearchText = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('pt-BR').trim()
 
 
 export default function App() {
@@ -58,6 +59,7 @@ export default function App() {
   const [libraryLoading, setLibraryLoading] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   const [selectedChannel, setSelectedChannel] = useState<Channel | null>(null)
+  const searchGroupBeforeQueryRef = useRef<string | null>(null)
   const [recentChannels, setRecentChannels] = useState<Channel[]>([])
   const [favoriteChannels, setFavoriteChannels] = useState<Channel[]>([])
   const [sidebarOpen, setSidebarOpen] = useState(false)
@@ -69,7 +71,7 @@ export default function App() {
   const groupPickerRef = useRef<HTMLDivElement>(null)
   const autoRecommendRef = useRef(true)
   // All channels render at once (cards use content-visibility, so off-screen ones are cheap).
-  const channelLimit = Number.MAX_SAFE_INTEGER
+  const [channelLimit, setChannelLimit] = useState(48)
   const [channelView, setChannelView] = usePreference('streamhub-channel-view', 'grid', ['grid', 'list'] as const)
   const [miniPlayer, setMiniPlayer] = useState(false)
   /** Fire TV: video in full screen (true) or browsing the app (false). */
@@ -98,7 +100,9 @@ export default function App() {
   /** The viewer closed the floating player; it stays docked until they scroll back up. */
   const [miniDismissed, setMiniDismissed] = useState(false)
   const [miniCorner, setMiniCorner] = usePreference<'br' | 'bl' | 'tr' | 'tl'>('streamhub-mini-corner', 'br', ['br', 'bl', 'tr', 'tl'])
+  const [miniWidth, setMiniWidth] = usePreference('streamhub-mini-width', '460', ['320', '380', '460', '560'] as const)
   const [miniDrag, setMiniDrag] = useState<{ x: number; y: number } | null>(null)
+  const [miniPosition, setMiniPosition] = useState<{ x: number; y: number } | null>(null)
   const floatingPlayer = miniPlayer && !miniDismissed
   /** Scroll position of the channel list before a click sent the page to the player. */
   const [listReturn, setListReturn] = useState<number | null>(null)
@@ -170,14 +174,15 @@ export default function App() {
     const screen = (event.currentTarget.parentElement as HTMLElement).getBoundingClientRect()
     const offset = { x: event.clientX - screen.left, y: event.clientY - screen.top }
     event.currentTarget.setPointerCapture(event.pointerId)
-    const move = (moveEvent: PointerEvent) => setMiniDrag({ x: moveEvent.clientX - offset.x, y: moveEvent.clientY - offset.y })
+    const move = (moveEvent: PointerEvent) => setMiniDrag({ x: Math.max(0, Math.min(window.innerWidth - screen.width, moveEvent.clientX - offset.x)), y: Math.max(0, Math.min(window.innerHeight - screen.height, moveEvent.clientY - offset.y)) })
     const up = (upEvent: PointerEvent) => {
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', up)
       setMiniDrag(null)
-      const right = upEvent.clientX > window.innerWidth / 2
-      const bottom = upEvent.clientY > window.innerHeight / 2
-      setMiniCorner(`${bottom ? 'b' : 't'}${right ? 'r' : 'l'}` as 'br' | 'bl' | 'tr' | 'tl')
+      const x = Math.max(0, Math.min(window.innerWidth - screen.width, upEvent.clientX - offset.x))
+      const y = Math.max(0, Math.min(window.innerHeight - screen.height, upEvent.clientY - offset.y))
+      setMiniPosition({ x, y })
+      setMiniCorner('br')
     }
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', up)
@@ -261,15 +266,31 @@ export default function App() {
   [regularPlaylistChannels, selectedGroup, categoryStyle])
   // Filtra categoria/subcategoria nos canais originais e só depois junta as
   // versões (HD/FHD), para que nenhum canal suma da categoria a que pertence.
-  const filteredRegularChannels = useMemo(() => collapseChannelVariants(regularPlaylistChannels.filter((channel) => {
-    if ((selectedGroup === 'Todos' || selectedGroup === 'Recomendados') && !query.trim() && channel.group === 'Internacionais') return false
-    const groupMatch = selectedGroup === 'Todos' || selectedGroup === 'Recomendados' || selectedGroup === 'Recentes' || selectedGroup === 'Favoritos' || selectedGroup === '+18' || groupName(channel) === selectedGroup
-    const subgroupMatch = selectedSubgroup === 'Todos' || channel.subgroup === selectedSubgroup
-    return groupMatch && subgroupMatch
-  })).filter((channel) => channel.name.toLowerCase().includes(query.toLowerCase())).sort((a, b) => Number(a.group === 'Internacionais') - Number(b.group === 'Internacionais') || compareChannelNames(a, b)), [regularPlaylistChannels, query, selectedGroup, selectedSubgroup, categoryStyle])
-  const recentCollapsed = useMemo(() => collapseChannelVariants(recentChannels).filter((channel) => channel.name.toLowerCase().includes(query.toLowerCase())), [recentChannels, query])
-  const favoriteCollapsed = useMemo(() => collapseChannelVariants(favoritePlaylistChannels.filter((channel) => !isAdultChannel(channel))).filter((channel) => channel.name.toLowerCase().includes(query.toLowerCase())).sort(compareChannelNames), [favoritePlaylistChannels, query])
-  const adultCollapsed = useMemo(() => collapseChannelVariants(adultPlaylistChannels).filter((channel) => channel.name.toLowerCase().includes(query.toLowerCase())).sort(compareChannelNames), [adultPlaylistChannels, query])
+  const searchKey = normalizeSearchText(query)
+  const searchableRegularChannels = useMemo(() => collapseChannelVariants(regularPlaylistChannels).sort(compareChannelNames), [regularPlaylistChannels])
+  const filteredRegularChannels = useMemo(() => {
+    if (searchKey) return searchableRegularChannels.filter((channel) => normalizeSearchText(channel.name).includes(searchKey) || normalizeSearchText(channel.group).includes(searchKey) || normalizeSearchText(channel.subgroup || '').includes(searchKey))
+    const source = regularPlaylistChannels.filter((channel) => {
+      if ((selectedGroup === 'Todos' || selectedGroup === 'Recomendados') && channel.group === 'Internacionais') return false
+      const groupMatch = selectedGroup === 'Todos' || selectedGroup === 'Recomendados' || selectedGroup === 'Recentes' || selectedGroup === 'Favoritos' || selectedGroup === '+18' || groupName(channel) === selectedGroup
+      const subgroupMatch = selectedSubgroup === 'Todos' || channel.subgroup === selectedSubgroup
+      return groupMatch && subgroupMatch
+    })
+    return collapseChannelVariants(source).sort((a, b) => Number(a.group === 'Internacionais') - Number(b.group === 'Internacionais') || compareChannelNames(a, b))
+  }, [regularPlaylistChannels, searchableRegularChannels, searchKey, selectedGroup, selectedSubgroup, categoryStyle])
+  useEffect(() => {
+    if (searchKey) {
+      if (searchGroupBeforeQueryRef.current === null) searchGroupBeforeQueryRef.current = selectedGroup
+      if (selectedGroup !== 'Todos') { setSelectedGroup('Todos'); setSelectedSubgroup('Todos') }
+    } else if (searchGroupBeforeQueryRef.current !== null) {
+      setSelectedGroup(searchGroupBeforeQueryRef.current)
+      searchGroupBeforeQueryRef.current = null
+    }
+  }, [searchKey])
+  useEffect(() => { setChannelLimit(48) }, [searchKey, selectedGroup, selectedSubgroup, channelSort, channelQuality, channelOnlyFavorites])
+  const recentCollapsed = useMemo(() => collapseChannelVariants(recentChannels).filter((channel) => normalizeSearchText(channel.name).includes(searchKey)), [recentChannels, searchKey])
+  const favoriteCollapsed = useMemo(() => collapseChannelVariants(favoritePlaylistChannels.filter((channel) => !isAdultChannel(channel))).filter((channel) => normalizeSearchText(channel.name).includes(searchKey)).sort(compareChannelNames), [favoritePlaylistChannels, searchKey])
+  const adultCollapsed = useMemo(() => collapseChannelVariants(adultPlaylistChannels).filter((channel) => normalizeSearchText(channel.name).includes(searchKey)).sort(compareChannelNames), [adultPlaylistChannels, searchKey])
   // Home feed (YouTube-style): every regular channel plus unfiltered favorites/recents.
   const homeChannels = useMemo(() => collapseChannelVariants(regularPlaylistChannels).sort(compareChannelNames), [regularPlaylistChannels])
   const homeFavorites = useMemo(() => collapseChannelVariants(favoritePlaylistChannels.filter((channel) => !isAdultChannel(channel))).sort(compareChannelNames), [favoritePlaylistChannels])
@@ -290,19 +311,19 @@ export default function App() {
   const recommendedChannels = useMemo(() => {
     if (!recommendations) return null
     const list = [...recommendations.sameBrand, ...recommendations.related]
-    const key = query.trim().toLowerCase()
-    return key ? list.filter((channel) => channel.name.toLowerCase().includes(key)) : list
-  }, [recommendations, query])
+    return searchKey ? list.filter((channel) => normalizeSearchText(channel.name).includes(searchKey)) : list
+  }, [recommendations, searchKey])
   const isFavoriteChannel = (channel: Channel) => favoriteKeys.has(canonicalChannelKey(channel))
   const showingRecommendations = selectedGroup === 'Recomendados' && recommendedChannels !== null
-  const baseChannels = showingRecommendations ? recommendedChannels : selectedGroup === 'Recentes' ? recentCollapsed : selectedGroup === 'Favoritos' ? favoriteCollapsed : selectedGroup === '+18' ? adultCollapsed : filteredRegularChannels
+  const baseChannels = searchKey ? filteredRegularChannels : showingRecommendations ? recommendedChannels : selectedGroup === 'Recentes' ? recentCollapsed : selectedGroup === 'Favoritos' ? favoriteCollapsed : selectedGroup === '+18' ? adultCollapsed : filteredRegularChannels
   // Sorting and filters for the channel list (not applied to recommendations, which are grouped).
   const channels = useMemo(() => {
-    if (showingRecommendations) return baseChannels
+    if (showingRecommendations && !searchKey) return baseChannels
+    if (searchKey) return baseChannels
     const recentRank = new Map(recentChannels.map((channel, index) => [canonicalChannelKey(channel), index]))
     let list = baseChannels
-    if (channelOnlyFavorites === '1') list = list.filter(isFavoriteChannel)
-    if (channelQuality !== 'all') list = list.filter((channel) => channelQualities(channel).includes(channelQuality))
+    if (channelOnlyFavorites === '1' && !searchKey) list = list.filter(isFavoriteChannel)
+    if (channelQuality !== 'all' && !searchKey) list = list.filter((channel) => channelQualities(channel).includes(channelQuality))
     if (channelSort === 'default') return list
     const sorted = list.slice()
     const byName = (a: Channel, b: Channel) => compareChannelNames(a, b)
@@ -313,7 +334,7 @@ export default function App() {
     else if (channelSort === 'favorites') sorted.sort((a, b) => Number(isFavoriteChannel(b)) - Number(isFavoriteChannel(a)) || byName(a, b))
     else if (channelSort === 'recent') sorted.sort((a, b) => (recentRank.get(canonicalChannelKey(a)) ?? 1e9) - (recentRank.get(canonicalChannelKey(b)) ?? 1e9) || byName(a, b))
     return sorted
-  }, [baseChannels, showingRecommendations, channelSort, channelQuality, channelOnlyFavorites, recentChannels, favoriteKeys])
+  }, [baseChannels, showingRecommendations, searchKey, channelSort, channelQuality, channelOnlyFavorites, recentChannels, favoriteKeys])
   const groupCounts = useMemo(() => {
     const counts = new Map<string, number>()
     for (const channel of regularPlaylistChannels) { const name = groupName(channel); counts.set(name, (counts.get(name) || 0) + 1) }
@@ -350,7 +371,7 @@ export default function App() {
   }, [tvFullscreen, tvOverlay, tvControls, tvFit])
   // Channel order for zapping and the Fire TV menu: the list on screen, but never the
   // "Recomendados" list (which doesn't contain the channel being watched).
-  const tvChannelList = useMemo(() => !showingRecommendations && channels.length ? channels : collapseChannelVariants(regularPlaylistChannels).sort(compareChannelNames), [showingRecommendations, channels, regularPlaylistChannels])
+  const tvChannelList = useMemo(() => !showingRecommendations && channels.length ? channels : searchableRegularChannels, [showingRecommendations, channels, searchableRegularChannels])
   // Fire TV full-screen keys (called by tv.ts while watching with the menu closed).
   tvKeyRef.current = (event) => {
     const video = document.querySelector<HTMLVideoElement>('.player-screen video')
@@ -616,7 +637,7 @@ export default function App() {
       <form className="yt-search" role="search" onSubmit={(event) => { event.preventDefault(); (document.activeElement as HTMLElement | null)?.blur() }}><div className="yt-search-box"><Search size={17} className="yt-search-icon" /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={contentMode === 'movie' ? 'Pesquisar filmes' : contentMode === 'series' ? 'Pesquisar séries' : contentMode === 'adult' ? 'Pesquisar na área +18' : 'Pesquisar canais'} aria-label="Pesquisar" />{query && <button className="yt-search-clear" type="button" aria-label="Limpar pesquisa" onClick={() => setQuery('')}><X size={18} /></button>}</div><button type="submit" className="yt-search-btn" aria-label="Pesquisar" title="Pesquisar"><Search size={20} /></button></form>
       <div className="yt-topbar-end">{contentMode === 'live' && <button className={mosaicActive ? 'yt-icon-btn yt-hide-sm active' : 'yt-icon-btn yt-hide-sm'} onClick={toggleMosaic} title={mosaicActive ? 'Sair do mosaico' : 'Mosaico: assistir até 4 canais'} aria-pressed={mosaicActive}><LayoutDashboard size={18} /></button>}<button className={theaterMode ? 'yt-icon-btn yt-hide-sm active' : 'yt-icon-btn yt-hide-sm'} onClick={toggleTheater} title={theaterMode ? 'Sair do modo teatro' : 'Modo teatro'} aria-pressed={theaterMode}><Theater size={19} /></button><button className="yt-icon-btn yt-hide-sm" onClick={exportM3u} title="Exportar canais em M3U"><Download size={19} /></button><button className="yt-icon-btn yt-hide-sm" onClick={() => fileRef.current?.click()} title="Importar outra playlist"><Upload size={19} /></button><button className="yt-icon-btn" onClick={() => setSettingsOpen(true)} title="Configurações e acesso"><Settings size={19} /></button><button className="yt-icon-btn" onClick={logout} title="Sair e remover a lista deste aparelho"><LogOut size={19} /></button></div>
       <input ref={fileRef} type="file" accept=".m3u,.m3u8,text/plain" hidden onChange={(e) => { const file = e.target.files?.[0]; if (file) void importFile(file); e.target.value = '' }} /></header>
-    <div className="layout"><main className="content"><section className={!selectedChannel && !mosaicActive ? 'watch-area is-empty' : 'watch-area'}><div className="player-card"><div ref={playerSlotRef} className="player-slot"><div className={`player-screen ${floatingPlayer ? `mini-player mini-${miniCorner}${miniDrag ? ' mini-dragging' : ''}` : ''}`} style={floatingPlayer && miniDrag ? { left: miniDrag.x, top: miniDrag.y, right: 'auto', bottom: 'auto' } : undefined}>{floatingPlayer && <div className="mini-bar" onPointerDown={startMiniDrag} title="Arraste para mudar de canto"><GripHorizontal size={16} /><span>Arraste para mover</span><button onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })} title="Voltar ao player"><Maximize2 size={14} /> Expandir</button><button onClick={closeMiniPlayer} title="Fechar (pausa o canal)" aria-label="Fechar mini player"><X size={16} /></button></div>}{mosaicActive ? <Mosaic channels={mosaicChannels} onRemove={removeFromMosaic} notice={mosaicNotice} layout={mosaicLayout} onLayoutChange={(next) => { setMosaicTarget(null); changeMosaicLayout(next) }} target={mosaicTarget} onTarget={setMosaicTarget} onMove={moveInMosaic} onDropChannel={(channel, index) => { placeInMosaic(channel, index); setMosaicTarget(null) }} /> : <ModernPlayer channel={selectedChannel} theaterMode={theaterMode} onToggleTheater={toggleTheater} onEnded={playNextEpisode} onToggleFullscreen={isTv ? () => setTvWatching((value) => !value) : undefined} />}</div></div>{selectedChannel && !mosaicActive && <div className="video-meta"><div className="video-meta-logo">{selectedChannel.logo ? <img src={selectedChannel.logo} alt="" onError={(e) => { e.currentTarget.style.display = 'none' }} /> : <Tv size={20} />}</div><div className="video-meta-info"><h1>{selectedChannel.name}</h1><p>{selectedChannel.kind === 'movie' ? `Filme · ${selectedChannel.subgroup || ''}` : selectedChannel.kind === 'series' ? selectedChannel.subgroup : `${groupLabel(selectedChannel.group)} · transmissão ao vivo`}</p></div>{(!selectedChannel.kind || selectedChannel.kind === 'live') && <button className={favorite ? 'yt-subscribe active' : 'yt-subscribe'} onClick={() => toggleFavorite(selectedChannel)} title={favorite ? 'Remover dos favoritos' : 'Adicionar aos favoritos'} aria-pressed={favorite}><Star size={17} fill={favorite ? 'currentColor' : 'none'} />{favorite ? 'Favoritado' : 'Favoritar'}</button>}{contentMode === 'live' && channelPanelHidden && <button className="yt-subscribe active yt-show-panel" onClick={() => setChannelPanelHidden(false)} title="Mostrar lista de canais"><PanelRightOpen size={17} />Mostrar canais</button>}</div>}</div></section>
+    <div className="layout"><main className="content"><section className={!selectedChannel && !mosaicActive ? 'watch-area is-empty' : 'watch-area'}><div className="player-card"><div ref={playerSlotRef} className="player-slot"><div className={`player-screen ${floatingPlayer ? `mini-player mini-${miniCorner}${miniDrag ? ' mini-dragging' : ''}${miniPosition ? ' mini-positioned' : ''}` : ''}`} style={floatingPlayer ? { '--mini-width': `${miniWidth}px`, ...(miniPosition ? { left: miniPosition.x, top: miniPosition.y, right: 'auto', bottom: 'auto' } : {}), ...(miniDrag ? { left: miniDrag.x, top: miniDrag.y, right: 'auto', bottom: 'auto' } : {}) } as React.CSSProperties : undefined}>{floatingPlayer && <div className="mini-bar" onPointerDown={startMiniDrag} title="Arraste para mover"><GripHorizontal size={16} /><span>Arraste para mover</span><label className="mini-size-control" onPointerDown={(event) => event.stopPropagation()}>Tamanho<select aria-label="Tamanho do mini player" value={miniWidth} onChange={(event) => setMiniWidth(event.target.value as typeof miniWidth)}>{[['320','Pequeno'],['380','Médio'],['460','Grande'],['560','Extra grande']].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label><button onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })} title="Voltar ao player"><Maximize2 size={14} /> Expandir</button><button onClick={closeMiniPlayer} title="Fechar (pausa o canal)" aria-label="Fechar mini player"><X size={16} /></button></div>}{mosaicActive ? <Mosaic channels={mosaicChannels} onRemove={removeFromMosaic} notice={mosaicNotice} layout={mosaicLayout} onLayoutChange={(next) => { setMosaicTarget(null); changeMosaicLayout(next) }} target={mosaicTarget} onTarget={setMosaicTarget} onMove={moveInMosaic} onDropChannel={(channel, index) => { placeInMosaic(channel, index); setMosaicTarget(null) }} /> : <ModernPlayer channel={selectedChannel} theaterMode={theaterMode} onToggleTheater={toggleTheater} onEnded={playNextEpisode} onToggleFullscreen={isTv ? () => setTvWatching((value) => !value) : undefined} />}</div></div>{selectedChannel && !mosaicActive && <div className="video-meta"><div className="video-meta-logo">{selectedChannel.logo ? <img src={selectedChannel.logo} alt="" onError={(e) => { e.currentTarget.style.display = 'none' }} /> : <Tv size={20} />}</div><div className="video-meta-info"><h1>{selectedChannel.name}</h1><p>{selectedChannel.kind === 'movie' ? `Filme · ${selectedChannel.subgroup || ''}` : selectedChannel.kind === 'series' ? selectedChannel.subgroup : `${groupLabel(selectedChannel.group)} · transmissão ao vivo`}</p></div>{(!selectedChannel.kind || selectedChannel.kind === 'live') && <button className={favorite ? 'yt-subscribe active' : 'yt-subscribe'} onClick={() => toggleFavorite(selectedChannel)} title={favorite ? 'Remover dos favoritos' : 'Adicionar aos favoritos'} aria-pressed={favorite}><Star size={17} fill={favorite ? 'currentColor' : 'none'} />{favorite ? 'Favoritado' : 'Favoritar'}</button>}{contentMode === 'live' && channelPanelHidden && <button className="yt-subscribe active yt-show-panel" onClick={() => setChannelPanelHidden(false)} title="Mostrar lista de canais"><PanelRightOpen size={17} />Mostrar canais</button>}</div>}</div></section>
       {contentMode === 'live' && selectedChannel && !mosaicActive && <EpgGuide channel={selectedChannel} connection={xtreamConnection} />}
       {contentMode === 'adult' && !selectedSeries ? <section className="channels-section media-library adult-section">
         <div className="section-heading"><div><span className="eyebrow">CONTEÚDO ADULTO</span><h2>Área +18</h2></div><span className="count">{(adultChannelList.length + adultMedia.length).toLocaleString('pt-BR')} itens</span></div>

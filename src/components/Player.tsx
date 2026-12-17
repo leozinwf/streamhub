@@ -31,6 +31,13 @@ function uniqueVariants(channel: Channel | null): ChannelVariant[] {
   return Array.from(new Map(channel.variants.map((variant) => [variant.id, variant])).values())
 }
 
+function bufferAhead(video: HTMLVideoElement) {
+  for (let i = 0; i < video.buffered.length; i += 1) {
+    if (video.buffered.start(i) <= video.currentTime + 0.2 && video.buffered.end(i) >= video.currentTime) return video.buffered.end(i) - video.currentTime
+  }
+  return 0
+}
+
 function safePlay(video: HTMLVideoElement, audible = false) {
   void video.play().catch((error: unknown) => {
     if (error instanceof DOMException && error.name === 'AbortError') return
@@ -54,19 +61,26 @@ const SCREEN_FITS = ['contain', 'cover', 'fill'] as const
 const SCREEN_FIT_LABELS: Record<(typeof SCREEN_FITS)[number], string> = { contain: 'Ajustar', cover: 'Preencher', fill: 'Esticar' }
 const SCREEN_FIT_HINTS: Record<(typeof SCREEN_FITS)[number], string> = { contain: 'Sem cortes (original)', cover: 'Corta as bordas', fill: 'Ocupa toda a tela' }
 /** How far back (seconds) a live channel can be rewound. The browser may keep less. */
-const DVR_BUFFER_SECONDS = 30 * 60
+const DVR_BUFFER_SECONDS = 15 * 60
 /**
  * Memory budget for already-played HLS media. Browsers cap a SourceBuffer at
  * roughly 150 MB; holding 30 minutes of HD video overflows it, appends start
  * failing and playback freezes until the buffer is flushed (e.g. by switching
  * quality). The rewind window is derived from the bitrate to stay under it.
  */
-const BACK_BUFFER_BUDGET_BYTES = (isAndroidApp ? 30 : 90) * 1024 * 1024
-const MIN_BACK_BUFFER_SECONDS = 60
+const BACK_BUFFER_BUDGET_BYTES = (isAndroidApp ? 24 : 48) * 1024 * 1024
+const MIN_BACK_BUFFER_SECONDS = 30
 /** MPEG-TS has no bitrate info up front, so keep a conservative fixed window. */
-const TS_BACK_BUFFER_SECONDS = 4 * 60
+const TS_BACK_BUFFER_SECONDS = 2 * 60
 /** Playback that makes no progress for this long counts as frozen. */
-const STALL_TIMEOUT_MS = 4000
+const STALL_TIMEOUT_MS = 9000
+const STALL_RESET_MS = 30000
+/** A stall next to an already-buffered range is a timestamp gap: hop it quickly. */
+const GAP_STALL_MS = 1500
+const MAX_GAP_SECONDS = 3
+/** MPEG-TS live: media kept ahead of the playhead to absorb network jitter. */
+const TS_LIVE_CUSHION_SECONDS = 10
+const TS_MAX_LATENCY_SECONDS = 30
 
 function backBufferFor(bitrate: number) {
   if (!bitrate || !Number.isFinite(bitrate)) return 3 * 60
@@ -79,6 +93,8 @@ const LIVE_EDGE_TOLERANCE = 8
 
 type Timeline = { start: number; end: number; bufferedEnd: number }
 type MenuPanel = 'main' | 'quality' | 'speed' | 'fit'
+const VIDEO_RATIOS = ['16/9', '4/3', '21/9', '1/1', 'original'] as const
+const VIDEO_RATIO_LABELS: Record<(typeof VIDEO_RATIOS)[number], string> = { '16/9': '16:9', '4/3': '4:3', '21/9': '21:9', '1/1': '1:1', original: 'Original' }
 
 /** Seekable window: whole file for VOD; for live, from the oldest kept media to the live edge. */
 function readTimeline(video: HTMLVideoElement, hls: Hls | null, live: boolean): Timeline {
@@ -131,6 +147,18 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
   const isLiveRef = useRef(false)
   /** False only after the viewer pauses; while true a paused video is restarted. */
   const wantPlayRef = useRef(true)
+  const intentionalPauseRef = useRef(false)
+  /** Playback diagnostics (stats panel, key "i"): recent events and counters. */
+  const diagRef = useRef({ log: [] as string[], waits: 0, lastFrag: '', slowFrags: 0, fragLoadingSince: 0 })
+  const logDiag = (message: string) => {
+    const time = new Date().toLocaleTimeString('pt-BR', { hour12: false })
+    const log = diagRef.current.log
+    log.push(`${time} ${message}`)
+    if (log.length > 14) log.splice(0, log.length - 14)
+    console.info('[StreamHub player]', message)
+  }
+  const [showStats, setShowStats] = useState(false)
+  const [, setStatsTick] = useState(0)
   const tapRevealRef = useRef(false)
   const theaterToggleRef = useRef(onToggleTheater)
   theaterToggleRef.current = onToggleTheater
@@ -147,6 +175,7 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
   const [isMuted, setIsMuted] = useState(false)
   const [volume, setVolume] = useState(readVolume)
   const [screenFit, setScreenFit] = usePreference('streamhub-screen-fit', 'contain', SCREEN_FITS)
+  const [videoRatio, setVideoRatio] = usePreference('streamhub-video-ratio', '16/9', VIDEO_RATIOS)
   const [mutedPreference, setMutedPreference] = usePreference('streamhub-muted', '0', ['0', '1'] as const)
   const [currentTime, setCurrentTime] = useState(0)
   const [timeline, setTimeline] = useState<Timeline>({ start: 0, end: 0, bufferedEnd: Number.NaN })
@@ -262,6 +291,7 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
       if (event.code === 'Space' || key === 'k') { event.preventDefault(); togglePlay(); showControls() }
       else if (key === 'm') { event.preventDefault(); video.muted = !video.muted; rememberAudio(video); showControls() }
       else if (key === 'f') { event.preventDefault(); void toggleFullscreen() }
+      else if (key === 'i') { event.preventDefault(); setShowStats((value) => !value) }
       else if (key === 't' && theaterToggleRef.current) { event.preventDefault(); theaterToggleRef.current() }
       else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') { event.preventDefault(); setPlayerVolume((video.muted ? 0 : video.volume) + (event.key === 'ArrowUp' ? 0.05 : -0.05)); showControls() }
       else if (event.key === 'ArrowLeft' || key === 'j') { event.preventDefault(); seekBy(-10); showControls() }
@@ -285,9 +315,12 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
     const cleanupVideo = () => {
       if (watchdogTimer) clearTimeout(watchdogTimer)
       watchdogTimer = null
+      // Teardown during automatic recovery must not look like a user pause.
+      intentionalPauseRef.current = true
       video.pause()
       video.removeAttribute('src')
       video.load()
+      window.setTimeout(() => { intentionalPauseRef.current = false }, 0)
     }
 
     const destroyPlayers = () => {
@@ -326,13 +359,15 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
           // Live catch-up is handled by the player (followLive) so pausing and
           // rewinding are not undone by mpegts jumping back to the edge.
           liveBufferLatencyChasing: false,
+          enableStashBuffer: true,
+          stashInitialSize: 512 * 1024,
           autoCleanupSourceBuffer: true,
           autoCleanupMaxBackwardDuration: TS_BACK_BUFFER_SECONDS,
           autoCleanupMinBackwardDuration: TS_BACK_BUFFER_SECONDS - 60,
         } as any)
         tsRef.current = player
         player.attachMediaElement(video)
-        player.on(mpegts.Events.ERROR, (_type, detail) => fail(`Falha MPEG-TS: ${String(detail || 'erro desconhecido')}`))
+        player.on(mpegts.Events.ERROR, (type, detail) => { logDiag(`mpegts erro: ${String(type)} ${String(detail)}`); fail(`Falha MPEG-TS: ${String(detail || 'erro desconhecido')}`) })
         player.load()
         startWatchdog()
         safePlay(video, true)
@@ -364,15 +399,15 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
         // channels (timeshift). The browser may evict older data earlier.
         // Adjusted per quality in LEVEL_SWITCHED (see backBufferFor).
         backBufferLength: 3 * 60,
-        maxBufferLength: 30,
-        maxMaxBufferLength: 60,
-        liveSyncDurationCount: 2,
+        maxBufferLength: 60,
+        maxMaxBufferLength: 120,
+        liveSyncDurationCount: 4,
         // Never auto-jump to the live edge: catching up is done by the
         // player only while the user is following the live broadcast.
         liveMaxLatencyDurationCount: Infinity,
         // When the stream gets behind, catch up gently rather than seeking
         // through the buffered timeline, which is perceived as a replay.
-        maxLiveSyncPlaybackRate: 1.15,
+        maxLiveSyncPlaybackRate: 1.25,
         manifestLoadingMaxRetry: 3,
         manifestLoadingRetryDelay: 1000,
         levelLoadingMaxRetry: 4,
@@ -391,6 +426,28 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
         const level = hls.levels[data.level]
         setActiveHeight(level?.height || 0)
         hls.config.backBufferLength = backBufferFor(level?.bitrate || 0)
+        logDiag(`qualidade: ${level?.height || '?'}p ${level?.bitrate ? `${(level.bitrate / 1e6).toFixed(1)} Mbps` : ''}`)
+      })
+      let lastUpstream = ''
+      hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
+        const details = data.networkDetails as { getResponseHeader?: (name: string) => string | null; headers?: Headers } | undefined
+        const upstream = details?.getResponseHeader?.('x-streamhub-upstream') ?? details?.headers?.get?.('x-streamhub-upstream') ?? ''
+        const host = upstream.split(' ')[0]
+        const sequence = Number(upstream.match(/seq=(\d+)/)?.[1] || 0)
+        const lastSequence = Number(lastUpstream.match(/seq=(\d+)/)?.[1] || 0)
+        if (host && (host !== lastUpstream.split(' ')[0] || (sequence && lastSequence && Math.abs(sequence - lastSequence) > 50))) logDiag(`playlist vinda de ${upstream}${lastUpstream ? ` (antes ${lastUpstream})` : ''}`)
+        if (upstream) lastUpstream = upstream
+      })
+      hls.on(Hls.Events.FRAG_LOADING, () => { diagRef.current.fragLoadingSince = Date.now() })
+      hls.on(Hls.Events.FRAG_LOADED, (_event, data) => {
+        diagRef.current.fragLoadingSince = 0
+        const { loading, total } = data.frag.stats
+        const seconds = Math.max(0, (loading.end - loading.start) / 1000)
+        const duration = data.frag.duration || 0
+        const mbps = seconds > 0 ? (total * 8) / seconds / 1e6 : 0
+        diagRef.current.lastFrag = `${seconds.toFixed(1)} s p/ ${duration.toFixed(1)} s de vídeo (${mbps.toFixed(1)} Mbps)`
+        // A segment that takes almost as long to download as to play leaves no margin: the picture will stutter.
+        if (duration && seconds > duration * 0.8) { diagRef.current.slowFrags += 1; logDiag(`segmento lento: ${diagRef.current.lastFrag}`) }
       })
       // Media is flowing again: give future failures a fresh set of retries.
       hls.on(Hls.Events.FRAG_BUFFERED, () => {
@@ -405,6 +462,10 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
       })
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (disposed) return
+        logDiag(`hls ${data.fatal ? 'ERRO FATAL' : 'aviso'}: ${data.details}${data.response?.code ? ` HTTP ${data.response.code}` : ''}`)
+        // Segments are arriving but land elsewhere on the timeline (the source
+        // restarted its clock): move the playhead to where they are now.
+        if (data.details === Hls.ErrorDetails.BUFFER_APPEND_NO_PROGRESS && realignTimeline()) return
         if (!data.fatal) {
           // The SourceBuffer is full: drop the played media now instead of
           // letting playback freeze until the next quality switch.
@@ -455,7 +516,14 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
     // restart the player.
     let lastTime = video.currentTime
     let lastProgressAt = Date.now()
+    let lastRecoveryAt = 0
     let stallStep = 0
+    const onWaiting = () => {
+      diagRef.current.waits += 1
+      const ahead = bufferAhead(video)
+      logDiag(`travou esperando dados (buffer à frente ${ahead.toFixed(1)} s)`)
+    }
+    video.addEventListener('waiting', onWaiting)
     const stallTimer = setInterval(() => {
       if (disposed) return
       const now = Date.now()
@@ -467,32 +535,88 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
       if (video.currentTime !== lastTime) {
         lastTime = video.currentTime
         lastProgressAt = now
-        stallStep = 0
+        // A tiny burst of media after recovery does not mean the underlying
+        // stall is fixed. Only reset escalation after a sustained playback.
+        if (stallStep && now - lastRecoveryAt >= STALL_RESET_MS) stallStep = 0
+        return
+      }
+      if (now - lastProgressAt >= GAP_STALL_MS && (skipBufferGap() || realignTimeline())) {
+        lastProgressAt = now
         return
       }
       if (now - lastProgressAt < STALL_TIMEOUT_MS) return
       lastProgressAt = now
       stallStep += 1
+      lastRecoveryAt = now
       recoverFromStall(stallStep)
     }, 1000)
+
+    // The playhead is stuck right before a hole in the buffer while media after
+    // the hole is already there. Live streams never fill such holes later (and
+    // mpegts.js has no gap handling of its own), so waiting only freezes.
+    const skipBufferGap = () => {
+      for (let i = 0; i < video.buffered.length; i += 1) {
+        const start = video.buffered.start(i)
+        if (start > video.currentTime && start - video.currentTime < MAX_GAP_SECONDS && video.buffered.end(i) > start + 0.5) {
+          logDiag(`pulou buraco de ${(start - video.currentTime).toFixed(2)} s no buffer`)
+          video.currentTime = start + 0.1
+          return true
+        }
+      }
+      return false
+    }
+
+    // IPTV restreams often restart their clock (timestamps jump by minutes or
+    // hours) without marking it in the playlist. hls.js then appends the new
+    // segments at the new times, far from the playhead, and playback freezes
+    // while it keeps re-downloading them ("bufferAppendNoProgress"). Seen as a
+    // playhead past the live edge (negative latency) or impossibly far behind.
+    const realignTimeline = () => {
+      const hls = hlsRef.current
+      if (!hls || !isLiveRef.current) return false
+      const details = hls.levels[hls.currentLevel >= 0 ? hls.currentLevel : hls.loadLevel]?.details
+      const sync = hls.liveSyncPosition
+      if (!details?.live || sync === null || !Number.isFinite(sync)) return false
+      const targetDuration = details.targetduration || 6
+      const pastEdge = video.currentTime - details.edge
+      const behind = sync - video.currentTime
+      const lost = pastEdge > targetDuration * 2 || (followLiveRef.current && behind > Math.max(90, details.totalduration + targetDuration * 2))
+      if (!lost) return false
+      logDiag(`linha do tempo do stream mudou (${pastEdge > 0 ? `+${pastEdge.toFixed(0)}` : `-${behind.toFixed(0)}`} s): indo para o ao vivo`)
+      followLiveRef.current = true
+      video.currentTime = sync
+      safePlay(video)
+      return true
+    }
 
     const recoverFromStall = (step: number) => {
       const hls = hlsRef.current
       const ts = tsRef.current
-      // A small gap in the buffer: hop over it.
-      for (let i = 0; i < video.buffered.length; i += 1) {
-        const start = video.buffered.start(i)
-        if (start > video.currentTime && start - video.currentTime < 2) { video.currentTime = start + 0.1; return }
-      }
+      if (skipBufferGap() || realignTimeline()) return
+      logDiag(`recuperação passo ${step}`)
       if (hls) {
+        const loadingFor = diagRef.current.fragLoadingSince ? Date.now() - diagRef.current.fragLoadingSince : 0
+        if (step <= 2 && loadingFor > 0 && loadingFor < 20000) {
+          // A segment is still downloading (slow source). startLoad() would
+          // abort it and start over, making the freeze longer: let it finish.
+          logDiag(`segmento ainda baixando há ${(loadingFor / 1000).toFixed(0)} s, aguardando`)
+          safePlay(video)
+          return
+        }
         if (step === 1) {
-          const sync = hls.liveSyncPosition
-          if (followLiveRef.current && sync !== null && Number.isFinite(sync) && sync > video.currentTime + 1) video.currentTime = sync
+          // Loading stopped (nothing in flight): resume it.
           hls.startLoad()
         } else if (step === 2) {
+          const sync = hls.liveSyncPosition
+          const details = hls.levels[hls.currentLevel >= 0 ? hls.currentLevel : hls.loadLevel]?.details
+          const targetDuration = details?.targetduration || 6
+          const safeEdge = sync !== null && Number.isFinite(sync) ? sync - targetDuration : Number.NaN
+          if (followLiveRef.current && Number.isFinite(safeEdge) && safeEdge > video.currentTime + targetDuration) video.currentTime = safeEdge
+          hls.startLoad()
+        } else if (step === 3) {
           // Same as picking a quality in the menu: flush and refetch.
           hls.currentLevel = hlsQualityRef.current
-        } else if (step === 3) {
+        } else if (step === 4) {
           hls.recoverMediaError()
         } else {
           setRetryKey((value) => value + 1)
@@ -500,15 +624,17 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
         safePlay(video)
         return
       }
-      if (ts && step === 1 && video.buffered.length) {
-        const end = video.buffered.end(video.buffered.length - 1)
-        if (end - video.currentTime > 1) { video.currentTime = Math.max(video.currentTime, end - 2); return }
+      if (ts) {
+        if (step === 1) { try { ts.unload(); ts.load(); ts.play() } catch { setRetryKey((value) => value + 1) } }
+        else setRetryKey((value) => value + 1)
+        return
       }
-      if (step >= 2) setRetryKey((value) => value + 1)
+      if (step >= 1) setRetryKey((value) => value + 1)
     }
 
     return () => {
       disposed = true
+      video.removeEventListener('waiting', onWaiting)
       clearInterval(stallTimer)
       if (watchdogTimer) clearTimeout(watchdogTimer)
       destroyPlayers()
@@ -604,7 +730,7 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
     wantPlayRef.current = true
     const onPlay = () => { wantPlayRef.current = true }
     // Only a pause while media is loaded is the viewer's; teardown pauses come with no data.
-    const onPause = () => { if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.ended) wantPlayRef.current = false }
+    const onPause = () => { if (!intentionalPauseRef.current && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.ended) wantPlayRef.current = false }
     const kick = () => { if (wantPlayRef.current && video.paused && !video.ended && video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) safePlay(video, true) }
     const events = ['loadeddata', 'canplay', 'canplaythrough', 'seeked'] as const
     video.addEventListener('play', onPlay)
@@ -632,17 +758,63 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
         // hold only a few segments); otherwise the next segment is gone.
         const details = hls.levels[hls.currentLevel >= 0 ? hls.currentLevel : hls.loadLevel]?.details
         const windowSeconds = details?.totalduration || 30
-        const maxBehind = Math.max(10, Math.min(30, windowSeconds - (details?.targetduration || 6)))
-        if (sync !== null && Number.isFinite(sync) && sync - video.currentTime > maxBehind) video.currentTime = sync
+        const targetDuration = details?.targetduration || 6
+        const maxBehind = Math.max(targetDuration * 2, Math.min(45, windowSeconds - targetDuration * 2))
+        // Only ever jump forward, to the sync point (always inside the playlist
+        // window). Jumping to a point behind it replayed seconds already seen
+        // and, on short playlists, landed outside the window and froze.
+        if (sync !== null && Number.isFinite(sync) && sync - video.currentTime > maxBehind) { logDiag(`pulou ${(sync - video.currentTime).toFixed(0)} s para perto do ao vivo`); video.currentTime = sync }
         return
       }
       if (!video.buffered.length) return
+      // MPEG-TS arrives in real time, so the media buffered ahead is the only
+      // protection against network jitter. Only trim it when the delay is
+      // really large, and keep a cushion (jumping to 2 s from the end made
+      // every later hiccup freeze the picture again).
       const end = video.buffered.end(video.buffered.length - 1)
-      if (end - video.currentTime > 8) video.currentTime = Math.max(video.currentTime, end - 2)
+      if (end - video.currentTime > TS_MAX_LATENCY_SECONDS) { logDiag(`pulou ${(end - TS_LIVE_CUSHION_SECONDS - video.currentTime).toFixed(0)} s para perto do ao vivo`); video.currentTime = end - TS_LIVE_CUSHION_SECONDS }
     }
     video.addEventListener('timeupdate', chase)
     return () => video.removeEventListener('timeupdate', chase)
   }, [isLive, activeUrl, retryKey, usingFallback])
+
+  useEffect(() => {
+    diagRef.current = { log: [], waits: 0, lastFrag: '', slowFrags: 0, fragLoadingSince: 0 }
+  }, [channel?.id])
+
+  useEffect(() => {
+    if (!showStats) return
+    const timer = setInterval(() => setStatsTick((value) => value + 1), 1000)
+    return () => clearInterval(timer)
+  }, [showStats])
+
+  const renderStats = () => {
+    const video = videoRef.current
+    if (!video) return null
+    const hls = hlsRef.current
+    const ts = tsRef.current
+    const diag = diagRef.current
+    const quality = video.getVideoPlaybackQuality?.()
+    const level = hls ? hls.levels[hls.currentLevel >= 0 ? hls.currentLevel : hls.loadLevel] : undefined
+    const tsInfo = ts ? (ts as any).statisticsInfo : undefined
+    const rows: Array<[string, string]> = [
+      ['Formato', hls ? 'HLS' : ts ? 'MPEG-TS' : 'Vídeo direto'],
+      ['Resolução', video.videoWidth ? `${video.videoWidth}×${video.videoHeight}` : '-'],
+      ['Bitrate do canal', level?.bitrate ? `${(level.bitrate / 1e6).toFixed(1)} Mbps` : '-'],
+      ['Velocidade da rede', hls ? `${(hls.bandwidthEstimate / 1e6).toFixed(1)} Mbps` : tsInfo?.speed ? `${((tsInfo.speed * 8) / 1000).toFixed(1)} Mbps` : '-'],
+      ['Último segmento', diag.lastFrag || '-'],
+      ['Segmentos lentos', String(diag.slowFrags)],
+      ['Buffer à frente', `${bufferAhead(video).toFixed(1)} s`],
+      ['Atraso do ao vivo', hls && Number.isFinite(hls.latency) ? `${hls.latency.toFixed(1)} s` : '-'],
+      ['Travadas', String(diag.waits)],
+      ['Frames perdidos', quality ? `${quality.droppedVideoFrames} de ${quality.totalVideoFrames}` : '-'],
+    ]
+    return <div className="player-stats" onPointerDown={(event) => event.stopPropagation()}>
+      <button className="player-stats-close" onClick={() => setShowStats(false)} aria-label="Fechar diagnóstico">×</button>
+      <table><tbody>{rows.map(([label, value]) => <tr key={label}><th>{label}</th><td>{value}</td></tr>)}</tbody></table>
+      {diag.log.length > 0 && <pre>{diag.log.slice().reverse().join('\n')}</pre>}
+    </div>
+  }
 
   const rememberAudio = (video: HTMLVideoElement) => {
     setMutedPreference(video.muted ? '1' : '0')
@@ -653,8 +825,8 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
   const setRecordingAhead = (enabled: boolean) => {
     const hls = hlsRef.current
     if (!hls) return
-    hls.config.maxBufferLength = enabled ? 600 : 30
-    hls.config.maxMaxBufferLength = enabled ? 900 : 60
+    hls.config.maxBufferLength = enabled ? 600 : 60
+    hls.config.maxMaxBufferLength = enabled ? 900 : 120
   }
 
   const leaveLiveEdge = () => {
@@ -778,10 +950,11 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
   const qualityBadge = badgeHeight >= 2160 || /4k|uhd/i.test(qualityText) ? '4K' : badgeHeight >= 720 || /hd/i.test(qualityText) ? 'HD' : ''
   const VolumeIcon = isMuted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2
 
-  return <div ref={rootRef} className={`video-wrapper player-modern ${controlsVisible || !isPlaying ? 'controls-visible' : 'controls-hidden'}`} onFocusCapture={showControls} onPointerDown={handlePointerDown} onMouseMove={showControls} onMouseLeave={scheduleHideControls} onDoubleClick={() => void toggleFullscreen()}>
+  return <div ref={rootRef} className={`video-wrapper player-modern ${controlsVisible || !isPlaying ? 'controls-visible' : 'controls-hidden'}`} style={videoRatio === 'original' ? undefined : { aspectRatio: videoRatio }} onFocusCapture={showControls} onPointerDown={handlePointerDown} onMouseMove={showControls} onMouseLeave={scheduleHideControls} onDoubleClick={() => void toggleFullscreen()}>
     <video ref={videoRef} controls={false} playsInline preload="auto" style={{ objectFit: screenFit }} onClick={handleVideoClick} />
-    <div className="now-playing"><div><strong>{channel.name}</strong><span>{groupLabel(channel.group)}</span></div><small>{activeVariant?.quality || (usingFallback ? 'MPEG-TS' : isMpegTs(activeUrl) ? 'MPEG-TS' : 'HLS')}</small></div>
+    <div className="now-playing"><div><strong>{channel.name}</strong><span>{groupLabel(channel.group)}</span></div><small title="Formato do stream">{usingFallback || isMpegTs(activeUrl) ? 'MPEG-TS' : isDirectVideo(activeUrl) ? 'Vídeo direto' : 'HLS'}{activeVariant?.quality ? ` · ${activeVariant.quality}` : ''}</small></div>
     {!isPlaying && !error && <button className="player-center-play" onClick={togglePlay} onDoubleClick={(event) => event.stopPropagation()} aria-label="Reproduzir"><Play size={30} fill="currentColor" /></button>}
+    {showStats && renderStats()}
     {notice && <div className="player-notice" role="status"><span>{notice.text}</span>{notice.action && <button onClick={notice.action.run}>{notice.action.label}</button>}</div>}
     {error && <div className="video-error"><span>{error}</span><button onClick={retry}><RefreshCw size={14} /> Tentar novamente</button></div>}
     <div className="shp-controls" onDoubleClick={(event) => event.stopPropagation()}>
@@ -814,9 +987,10 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
             {menuPanel === 'main' && <>
               <button className="shp-menu-item" role="menuitem" onClick={() => setMenuPanel('quality')}><SlidersHorizontal size={18} /><span className="shp-menu-label">Qualidade</span><span className="shp-menu-value">{qualityValue}<ChevronRight size={16} /></span></button>
               <button className="shp-menu-item" role="menuitem" onClick={() => setMenuPanel('speed')}><Gauge size={18} /><span className="shp-menu-label">Velocidade da reprodução</span><span className="shp-menu-value">{playbackRate === '1' ? 'Normal' : `${playbackRate}x`}<ChevronRight size={16} /></span></button>
-              <button className="shp-menu-item" role="menuitem" onClick={() => setMenuPanel('fit')}><Scan size={18} /><span className="shp-menu-label">Formato da imagem</span><span className="shp-menu-value">{SCREEN_FIT_LABELS[screenFit]}<ChevronRight size={16} /></span></button>
+              <button className="shp-menu-item" role="menuitem" onClick={() => setMenuPanel('fit')}><Scan size={18} /><span className="shp-menu-label">Formato e proporção</span><span className="shp-menu-value">{VIDEO_RATIO_LABELS[videoRatio]} · {SCREEN_FIT_LABELS[screenFit]}<ChevronRight size={16} /></span></button>
+              <button className="shp-menu-item" role="menuitem" onClick={() => { setShowStats((value) => !value); setSettingsOpen(false) }}><Gauge size={18} /><span className="shp-menu-label">Diagnóstico</span><span className="shp-menu-value">{showStats ? 'Ligado' : 'Tecla I'}</span></button>
             </>}
-            {menuPanel !== 'main' && <button className="shp-menu-item shp-menu-head" onClick={() => setMenuPanel('main')}><ChevronLeft size={18} /><span className="shp-menu-label">{menuPanel === 'quality' ? 'Qualidade' : menuPanel === 'speed' ? 'Velocidade da reprodução' : 'Formato da imagem'}</span></button>}
+            {menuPanel !== 'main' && <button className="shp-menu-item shp-menu-head" onClick={() => setMenuPanel('main')}><ChevronLeft size={18} /><span className="shp-menu-label">{menuPanel === 'quality' ? 'Qualidade' : menuPanel === 'speed' ? 'Velocidade da reprodução' : 'Formato e proporção'}</span></button>}
             {menuPanel === 'quality' && <>
               {variants.length > 1 && <>
                 <div className="shp-menu-section">Versão do canal</div>
@@ -831,6 +1005,9 @@ export default function Player({ channel, theaterMode = false, onToggleTheater, 
             </>}
             {menuPanel === 'speed' && PLAYBACK_RATES.map((rate) => <button key={rate} className="shp-menu-item" role="menuitemradio" aria-checked={playbackRate === rate} onClick={() => selectPlaybackRate(rate)}><span className="shp-check">{playbackRate === rate && <Check size={17} />}</span><span className="shp-menu-label">{rate === '1' ? 'Normal' : `${rate}x`}</span></button>)}
             {menuPanel === 'fit' && <>
+              <div className="shp-menu-section">Proporção da tela</div>
+              {VIDEO_RATIOS.map((ratio) => <button key={ratio} className="shp-menu-item" role="menuitemradio" aria-checked={videoRatio === ratio} onClick={() => setVideoRatio(ratio)}><span className="shp-check">{videoRatio === ratio && <Check size={17} />}</span><span className="shp-menu-label">{VIDEO_RATIO_LABELS[ratio]}</span><span className="shp-menu-value">{ratio === 'original' ? 'Proporção do vídeo' : 'Área do player'}</span></button>)}
+              <div className="shp-menu-section">Como preencher</div>
               {SCREEN_FITS.map((fit) => <button key={fit} className="shp-menu-item" role="menuitemradio" aria-checked={screenFit === fit} onClick={() => { setScreenFit(fit); setSettingsOpen(false) }}><span className="shp-check">{screenFit === fit && <Check size={17} />}</span><span className="shp-menu-label">{SCREEN_FIT_LABELS[fit]}</span><span className="shp-menu-value">{SCREEN_FIT_HINTS[fit]}</span></button>)}
               <div className="shp-menu-note">Salvo automaticamente neste navegador.</div>
             </>}

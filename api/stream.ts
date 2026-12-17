@@ -2,6 +2,14 @@ import { handleNodeRequest } from './adapter.js'
 
 const TIMEOUT_MS = 30000
 const MAX_MANIFEST_BYTES = 5 * 1024 * 1024
+/**
+ * IPTV playlist URLs often redirect to one of several servers. Each server
+ * numbers its segments differently, so when consecutive playlist reloads land
+ * on different servers the live timeline jumps by an hour or more and the
+ * player freezes. Keep reloading a playlist from the server it first went to.
+ */
+const stickyManifests = new Map<string, string>()
+const MAX_STICKY_MANIFESTS = 500
 
 function isAllowedUrl(value: string) {
   try {
@@ -73,7 +81,18 @@ export async function handleStream(req: Request): Promise<Response> {
     upstreamHeaders.Referer = requestReferer || `${target.origin}/`
     upstreamHeaders.Origin = requestOrigin || target.origin
 
-    const upstream = await fetch(target, { signal: controller.signal, headers: upstreamHeaders, redirect: 'follow' })
+    let upstream: Response | null = null
+    const stickyUrl = stickyManifests.get(target.toString())
+    if (stickyUrl) {
+      try {
+        const response = await fetch(stickyUrl, { signal: controller.signal, headers: upstreamHeaders, redirect: 'follow' })
+        if (response.ok) upstream = response
+        else { stickyManifests.delete(target.toString()); void response.body?.cancel().catch(() => undefined) }
+      } catch {
+        stickyManifests.delete(target.toString())
+      }
+    }
+    if (!upstream) upstream = await fetch(target, { signal: controller.signal, headers: upstreamHeaders, redirect: 'follow' })
     if (!upstream.ok) return new Response(`Servidor de origem respondeu HTTP ${upstream.status}.`, { status: upstream.status, headers: { 'Access-Control-Allow-Origin': '*' } })
 
     const contentType = upstream.headers.get('content-type') || ''
@@ -104,9 +123,15 @@ console.log('[STREAM DIAGNOSTIC]', diagnostic);
       const manifestBytes = new TextEncoder().encode(content).byteLength
       if (manifestBytes > MAX_MANIFEST_BYTES) return new Response('Manifesto HLS excede o limite permitido.', { status: 413 })
       const manifestLike = /^\s*#EXTM3U(?:\s|$)/i.test(content)
+      if (!manifestLike) stickyManifests.delete(target.toString())
+      else if (!stickyUrl && finalUrl.toString() !== target.toString()) {
+        if (stickyManifests.size >= MAX_STICKY_MANIFESTS) stickyManifests.delete(stickyManifests.keys().next().value as string)
+        stickyManifests.set(target.toString(), finalUrl.toString())
+      }
+      const mediaSequence = content.match(/#EXT-X-MEDIA-SEQUENCE:\s*(\d+)/i)?.[1]
       if (!manifestLike && looksLikeManifestUrl) return new Response('A origem respondeu algo que não é um manifesto HLS válido.', { status: 502, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' } })
       const rewritten = manifestLike ? rewriteManifest(content, req.url, finalUrl) : content
-      return new Response(rewritten, { status: 200, headers: { 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Cache-Control': 'no-store, no-cache, must-revalidate', Pragma: 'no-cache', 'Access-Control-Allow-Origin': '*' } })
+      return new Response(rewritten, { status: 200, headers: { 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Cache-Control': 'no-store, no-cache, must-revalidate', Pragma: 'no-cache', 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': 'X-StreamHub-Upstream', 'X-StreamHub-Upstream': `${finalUrl.host}${mediaSequence ? ` seq=${mediaSequence}` : ''}` } })
     }
 
     const headers = responseHeaders(upstream.headers)
